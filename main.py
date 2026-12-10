@@ -1,80 +1,115 @@
+# API REST amb les dades dels passatgers del Titanic, feta amb FastAPI.
+# Per arrencar el servidor: uvicorn main:app --reload
 
+import json
+from pathlib import Path
+from typing import Literal, Optional
+
+import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
-from typing import Optional
 
-app = FastAPI(title="API de Productos")
+# Creem l'aplicació (el títol surt a la documentació de /docs)
+app = FastAPI(title="API del Titanic")
 
-# --- Datos en memoria ---------------------------------------------------
 
-productos = [
-    {"id": 1, "nombre": "Teclado mecánico", "categoria": "Periféricos", "precio": 45.90, "stock": 30},
-    {"id": 2, "nombre": "Ratón inalámbrico", "categoria": "Periféricos", "precio": 19.99, "stock": 50},
-    {"id": 3, "nombre": "Monitor 24\"", "categoria": "Pantallas", "precio": 139.00, "stock": 15},
-    {"id": 4, "nombre": "Monitor 27\"", "categoria": "Pantallas", "precio": 199.50, "stock": 10},
-    {"id": 5, "nombre": "Auriculares", "categoria": "Audio", "precio": 29.99, "stock": 40},
-    {"id": 6, "nombre": "Altavoces", "categoria": "Audio", "precio": 34.50, "stock": 20},
-    {"id": 7, "nombre": "Webcam HD", "categoria": "Periféricos", "precio": 25.00, "stock": 25},
-    {"id": 8, "nombre": "Disco SSD 500GB", "categoria": "Almacenamiento", "precio": 55.00, "stock": 35},
-    {"id": 9, "nombre": "Disco SSD 1TB", "categoria": "Almacenamiento", "precio": 89.90, "stock": 18},
-    {"id": 10, "nombre": "Impresora láser", "categoria": "Impresión", "precio": 149.00, "stock": 8},
-    {"id": 11, "nombre": "Tableta gráfica", "categoria": "Periféricos", "precio": 69.00, "stock": 12},
-    {"id": 12, "nombre": "Silla de oficina", "categoria": "Mobiliario", "precio": 120.00, "stock": 6},
-]
+# --- Càrrega de dades ----------------------------------------------------
+# Les dades es llegeixen del CSV en arrencar i es guarden en memòria:
+# els canvis (POST i DELETE) es perden quan es reinicia el servidor
+
+COLUMNES = ["pclass", "survived", "name", "sex", "age", "sibsp", "parch", "fare", "embarked"]
+
+
+def carregar_dades():
+    df = pd.read_csv(Path(__file__).parent / "titanic3.csv", usecols=COLUMNES)
+    # El CSV no té identificador, així que n'afegim un
+    df.insert(0, "id", range(1, len(df) + 1))
+    # Passant per JSON els valors buits (NaN) es converteixen en None
+    return json.loads(df.to_json(orient="records"))
+
+
+elements = carregar_dades()
 
 
 # --- Esquema Pydantic ----------------------------------------------------
+# Valida les dades que arriben en crear un passatger; si no són correctes,
+# FastAPI respon automàticament amb un error 422
 
-class Producto(BaseModel):
-    nombre: str = Field(min_length=1)
-    categoria: str = Field(min_length=1)
-    precio: float = Field(gt=0, description="El precio debe ser mayor que 0")
-    stock: int = Field(ge=0, description="El stock no puede ser negativo")
+class Passatger(BaseModel):
+    pclass: int = Field(ge=1, le=3, description="Classe: 1, 2 o 3")
+    survived: int = Field(ge=0, le=1, description="0 = no, 1 = sí")
+    name: str = Field(min_length=1)
+    sex: Literal["male", "female"]
+    age: Optional[float] = Field(default=None, ge=0, le=120)
+    sibsp: int = Field(default=0, ge=0, description="Germans i parella a bord")
+    parch: int = Field(default=0, ge=0, description="Pares i fills a bord")
+    fare: Optional[float] = Field(default=None, ge=0, description="Preu del bitllet")
+    embarked: Optional[Literal["C", "Q", "S"]] = None
+
+
+# Busca un passatger pel seu id; si no existeix, retorna un error 404
+def buscar_per_id(element_id: int):
+    for element in elements:
+        if element["id"] == element_id:
+            return element
+    raise HTTPException(status_code=404, detail="Element no trobat")
 
 
 # --- Endpoints -------------------------------------------------------------
 
+# Informació general
 @app.get("/")
-def inicio():
+def inici():
     return {
-        "mensaje": "Bienvenido a la API de Productos",
-        "total_productos": len(productos),
-        "documentacion": "/docs",
+        "missatge": "Benvingut a l'API del Titanic",
+        "total_registres": len(elements),
+        "documentacio": "/docs",
     }
 
 
-@app.get("/productos")
-def listar_productos(
-    categoria: Optional[str] = None,
-    skip: int = Query(0, ge=0, description="Productos a saltar"),
-    limit: int = Query(5, ge=1, le=100, description="Máximo de productos por página"),
+# Llista els passatgers amb cerca per nom, filtres i paginació
+@app.get("/elements")
+def llistar_elements(
+    nom: Optional[str] = Query(None, description="Text a cercar dins del nom"),
+    sex: Optional[Literal["male", "female"]] = None,
+    pclass: Optional[int] = Query(None, ge=1, le=3),
+    survived: Optional[int] = Query(None, ge=0, le=1),
+    skip: int = Query(0, ge=0, description="Registres a saltar"),
+    limit: int = Query(10, ge=1, le=100, description="Màxim de registres per pàgina"),
 ):
-    resultado = productos
-    if categoria:
-        resultado = [p for p in productos if p["categoria"].lower() == categoria.lower()]
-    return resultado[skip : skip + limit]
+    resultat = elements
+    # La cerca no distingeix majúscules i minúscules
+    if nom:
+        resultat = [e for e in resultat if nom.lower() in e["name"].lower()]
+    if sex:
+        resultat = [e for e in resultat if e["sex"] == sex]
+    if pclass is not None:
+        resultat = [e for e in resultat if e["pclass"] == pclass]
+    # Es compara amb None perquè 0 també és un valor vàlid
+    if survived is not None:
+        resultat = [e for e in resultat if e["survived"] == survived]
+    # Paginació: saltem 'skip' registres i en retornem com a màxim 'limit'
+    return resultat[skip : skip + limit]
 
 
-@app.get("/productos/{producto_id}")
-def obtener_producto(producto_id: int):
-    for p in productos:
-        if p["id"] == producto_id:
-            return p
-    raise HTTPException(status_code=404, detail="Producto no encontrado")
+# Detall d'un passatger
+@app.get("/elements/{element_id}")
+def obtenir_element(element_id: int):
+    return buscar_per_id(element_id)
 
 
-@app.post("/productos", status_code=201)
-def crear_producto(producto: Producto):
-    nuevo_id = max((p["id"] for p in productos), default=0) + 1
-    nuevo_producto = {"id": nuevo_id, **producto.model_dump()}
-    productos.append(nuevo_producto)
-    return nuevo_producto
+# Crea un passatger nou (codi 201 = creat)
+@app.post("/elements", status_code=201)
+def crear_element(passatger: Passatger):
+    # El nou id és el més gran que hi ha més 1
+    nou_id = max((e["id"] for e in elements), default=0) + 1
+    nou_element = {"id": nou_id, **passatger.model_dump()}
+    elements.append(nou_element)
+    return nou_element
 
 
-@app.delete("/productos/{producto_id}")
-def eliminar_producto(producto_id: int):
-    for p in productos:
-        if p["id"] == producto_id:
-            productos.remove(p)
-            return {"mensaje": f"Producto {producto_id} eliminado"}
-    raise HTTPException(status_code=404, detail="Producto no encontrado")
+# Elimina un passatger
+@app.delete("/elements/{element_id}")
+def eliminar_element(element_id: int):
+    elements.remove(buscar_per_id(element_id))
+    return {"missatge": f"Element {element_id} eliminat"}
